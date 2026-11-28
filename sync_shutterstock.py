@@ -3,13 +3,13 @@ import json
 import time
 import urllib.request
 from datetime import datetime, timezone
-from bs4 import BeautifulSoup
+from playwright.sync_api import sync_playwright
 from PIL import Image, ImageOps
 
 PORTFOLIO_URL = "https://shutterstock.com"
 SITE_URL = "https://github.io"
 
-PINS_PER_DAY = 5
+PINS_PER_DAY = 2
 FRAME_BOX = (250, 220, 500, 650)
 DB_FILE = "posted.json"
 
@@ -17,31 +17,46 @@ os.makedirs("mockups", exist_ok=True)
 os.makedirs("go", exist_ok=True)
 posted = json.load(open(DB_FILE)) if os.path.exists(DB_FILE) else {}
 
-headers = {"User-Agent": "Mozilla/5.0"}
 found_items = []
 
-for page in range(1, 5):
-    url = f"{PORTFOLIO_URL}?page={page}"
-    req = urllib.request.Request(url, headers=headers)
-    try:
-        html = urllib.request.urlopen(req, timeout=15).read().decode("utf-8")
-    except Exception:
-        break
+with sync_playwright() as p:
+    browser = p.chromium.launch(headless=True)
+    context = browser.new_context(
+        user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+    )
+    page = context.new_page()
 
-    soup = BeautifulSoup(html, "html.parser")
-    links = soup.select("a[href*='/image-']")
-    if not links:
-        break
+    for page_num in range(1, 5):
+        url = f"{PORTFOLIO_URL}?page={page_num}"
+        page.goto(url, wait_until="networkidle", timeout=45000)
+        page.wait_for_timeout(3000)
 
-    for a in links:
-        href = "https://shutterstock.com" + a["href"].split("?")
-        img = a.find("img")
-        if img and img.get("src") and href not in posted:
-            title = img.get("alt") or "Wall Art Design"
-            found_items.append((href, img["src"], title))
+        links = page.query_selector_all("a[href*='/image-']")
+        if not links:
+            break
 
-room_bg = Image.open("room.jpg").convert("RGBA")
+        for a in links:
+            raw_href = a.get_attribute("href")
+            if not raw_href:
+                continue
+            href = "https://shutterstock.com" + raw_href.split("?")[0]
+            img = a.query_selector("img")
+            if img:
+                img_src = img.get_attribute("src")
+                title = img.get_attribute("alt") or "Wall Art Design"
+                if img_src and href not in posted:
+                    found_items.append((href, img_src, title))
+
+        if len(found_items) >= PINS_PER_DAY:
+            break
+
+    browser.close()
+
+print(f"Found {len(found_items)} new designs.")
+
+room_bg = Image.open("room.jpg.png").convert("RGBA")
 added_today = 0
+headers = {"User-Agent": "Mozilla/5.0"}
 
 for href, img_src, title in found_items:
     if added_today >= PINS_PER_DAY:
@@ -57,11 +72,11 @@ for href, img_src, title in found_items:
             art = Image.open(resp).convert("RGBA")
 
         canvas = room_bg.copy()
-        art_fitted = ImageOps.contain(art, (FRAME_BOX, FRAME_BOX), Image.Resampling.LANCZOS)
+        art_fitted = ImageOps.contain(art, (FRAME_BOX[2], FRAME_BOX[3]), Image.Resampling.LANCZOS)
         framed = ImageOps.expand(art_fitted, border=14, fill="#4A3520")
 
-        paste_x = FRAME_BOX + (FRAME_BOX - framed.width) // 2
-        paste_y = FRAME_BOX + (FRAME_BOX - framed.height) // 2
+        paste_x = FRAME_BOX[0] + (FRAME_BOX[2] - framed.width) // 2
+        paste_y = FRAME_BOX[1] + (FRAME_BOX[3] - framed.height) // 2
         canvas.paste(framed, (paste_x, paste_y), framed)
         canvas.convert("RGB").save(out_path, "JPEG", quality=92)
 
@@ -80,7 +95,8 @@ for href, img_src, title in found_items:
         }
         added_today += 1
         time.sleep(1)
-    except Exception:
+    except Exception as e:
+        print(f"Error on {href}: {e}")
         continue
 
 json.dump(posted, open(DB_FILE, "w"), indent=2)
