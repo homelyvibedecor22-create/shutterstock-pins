@@ -3,72 +3,72 @@ import json
 import time
 import urllib.request
 from datetime import datetime, timezone
-from playwright.sync_api import sync_playwright
 from PIL import Image, ImageOps
 
-PORTFOLIO_URL = "https://shutterstock.com"
+CONTRIBUTOR_NAME = "sanskritiethnic"
 SITE_URL = "https://github.io"
 
 PINS_PER_DAY = 2
-FRAME_BOX = (250, 220, 500, 650)
+FRAME_BOX = (250, 220, 500, 650)  # (x, y, width, height) on room.jpg.png
 DB_FILE = "posted.json"
 
 os.makedirs("mockups", exist_ok=True)
 os.makedirs("go", exist_ok=True)
 posted = json.load(open(DB_FILE)) if os.path.exists(DB_FILE) else {}
 
+headers = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+    "Accept": "application/json"
+}
+
 found_items = []
 
-with sync_playwright() as p:
-    browser = p.chromium.launch(headless=True)
-    context = browser.new_context(
-        user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
-    )
-    page = context.new_page()
-
-    for page_num in range(1, 5):
-        url = f"{PORTFOLIO_URL}?page={page_num}"
-        page.goto(url, wait_until="networkidle", timeout=45000)
-        page.wait_for_timeout(3000)
-
-        links = page.query_selector_all("a[href*='/image-']")
-        if not links:
+# Fetch directly from Shutterstock's portfolio JSON endpoint
+for page_num in range(1, 5):
+    api_url = f"https://shutterstock.com{CONTRIBUTOR_NAME}&page={page_num}&per_page=50"
+    req = urllib.request.Request(api_url, headers=headers)
+    try:
+        raw = urllib.request.urlopen(req, timeout=20).read().decode("utf-8")
+        data = json.loads(raw)
+        items = data.get("data", [])
+        if not items:
             break
 
-        for a in links:
-            raw_href = a.get_attribute("href")
-            if not raw_href:
-                continue
-            href = "https://shutterstock.com" + raw_href.split("?")[0]
-            img = a.query_selector("img")
-            if img:
-                img_src = img.get_attribute("src")
-                title = img.get_attribute("alt") or "Wall Art Design"
-                if img_src and href not in posted:
-                    found_items.append((href, img_src, title))
+        for item in items:
+            asset_id = str(item.get("id", ""))
+            title = item.get("description") or item.get("title") or "Wall Art Design"
+            link = item.get("link") or f"https://shutterstock.com{asset_id}"
+            if not link.startswith("http"):
+                link = "https://shutterstock.com" + link
 
-        if len(found_items) >= PINS_PER_DAY:
-            break
+            assets = item.get("assets", {})
+            img_src = (
+                assets.get("huge_thumb", {}).get("url")
+                or assets.get("preview_1000", {}).get("url")
+                or assets.get("preview", {}).get("url")
+            )
 
-    browser.close()
+            if asset_id and img_src and link not in posted:
+                found_items.append((asset_id, link, img_src, title))
+    except Exception as e:
+        print(f"Page {page_num} error: {e}")
+        break
 
 print(f"Found {len(found_items)} new designs.")
 
 room_bg = Image.open("room.jpg.png").convert("RGBA")
 added_today = 0
-headers = {"User-Agent": "Mozilla/5.0"}
 
-for href, img_src, title in found_items:
+for asset_id, href, img_src, title in found_items:
     if added_today >= PINS_PER_DAY:
         break
 
-    asset_id = href.split("-")[-1]
     out_path = f"mockups/ss_{asset_id}.jpg"
     go_path = f"go/{asset_id}.html"
 
     try:
-        req = urllib.request.Request(img_src, headers=headers)
-        with urllib.request.urlopen(req, timeout=15) as resp:
+        req = urllib.request.Request(img_src, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=20) as resp:
             art = Image.open(resp).convert("RGBA")
 
         canvas = room_bg.copy()
@@ -96,7 +96,7 @@ for href, img_src, title in found_items:
         added_today += 1
         time.sleep(1)
     except Exception as e:
-        print(f"Error on {href}: {e}")
+        print(f"Error on {asset_id}: {e}")
         continue
 
 json.dump(posted, open(DB_FILE, "w"), indent=2)
